@@ -16,6 +16,7 @@ from typing import Optional, Literal
 import jwt
 import bcrypt
 import httpx
+import stripe
 from dotenv import load_dotenv
 from fastapi import FastAPI, APIRouter, HTTPException, Depends, Header
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
@@ -42,6 +43,17 @@ ADMIN_PASSWORD = os.environ["ADMIN_PASSWORD"]
 ADMIN_NAME = os.environ.get("ADMIN_NAME", "Admin")
 
 FREE_SCAN_LIMIT = 15
+
+STRIPE_API_KEY = os.environ.get("STRIPE_API_KEY", "sk_test_emergent")
+APP_DOMAIN = os.environ.get("APP_DOMAIN", "http://localhost:3000")
+stripe.api_key = STRIPE_API_KEY
+
+PLAN_PRICING = {
+    "premium_monthly": {"amount": 799, "currency": "eur", "interval": "month", "name": "SproutScan Premium (Monthly)"},
+    "premium_yearly": {"amount": 4999, "currency": "eur", "interval": "year", "name": "SproutScan Premium (Yearly)"},
+}
+
+EMERGENT_AUTH_SESSION_URL = "https://demobackend.emergentagent.com/auth/v1/env/oauth/session-data"
 
 client = AsyncIOMotorClient(MONGO_URL)
 db = client[DB_NAME]
@@ -149,6 +161,14 @@ class CorrectionIn(BaseModel):
     field: str
     original: str
     suggested: str
+
+
+class GoogleSessionIn(BaseModel):
+    session_id: str
+
+
+class CheckoutIn(BaseModel):
+    plan: str  # premium_monthly | premium_yearly
 
 
 # ====================== Helpers ======================
@@ -601,6 +621,148 @@ async def list_corrections(user: dict = Depends(get_current_user)):
 async def list_recalls(_user: dict = Depends(get_current_user)):
     cur = db.recalls.find({}, {"_id": 0}).sort("createdAt", -1)
     return await cur.to_list(200)
+
+
+# ====================== Google Auth (Emergent) ======================
+@api.post("/auth/google/session")
+async def google_session(body: GoogleSessionIn):
+    """Exchange Emergent session_id for our JWT. Upserts user by email."""
+    async with httpx.AsyncClient(timeout=15) as c:
+        try:
+            r = await c.get(EMERGENT_AUTH_SESSION_URL, headers={"X-Session-ID": body.session_id})
+            if r.status_code != 200:
+                raise HTTPException(401, "Invalid Google session")
+            data = r.json()
+        except HTTPException:
+            raise
+        except Exception as e:
+            logger.exception("Google auth fetch failed")
+            raise HTTPException(502, f"Auth service unreachable: {e}")
+
+    email = (data.get("email") or "").lower()
+    name = data.get("name") or "Google User"
+    if not email:
+        raise HTTPException(400, "Google session missing email")
+
+    user = await db.users.find_one({"email": email})
+    if not user:
+        uid = str(uuid.uuid4())
+        user = {
+            "id": uid,
+            "name": name,
+            "email": email,
+            "password": "",  # No password for Google users
+            "role": "user",
+            "onboarded": False,
+            "provider": "google",
+            "picture": data.get("picture"),
+            "createdAt": now_iso(),
+        }
+        await db.users.insert_one({**user})
+        await get_subscription(uid)
+    else:
+        # Update picture/name if changed
+        await db.users.update_one(
+            {"id": user["id"]},
+            {"$set": {"name": name, "picture": data.get("picture"), "provider": user.get("provider", "google")}},
+        )
+        user["name"] = name
+
+    token = make_token(user["id"])
+    user.pop("_id", None); user.pop("password", None)
+    return {"token": token, "user": user}
+
+
+# ====================== Stripe Checkout ======================
+@api.post("/checkout/subscription")
+async def create_checkout(body: CheckoutIn, user: dict = Depends(get_current_user)):
+    if body.plan not in PLAN_PRICING:
+        raise HTTPException(400, "Invalid plan")
+    p = PLAN_PRICING[body.plan]
+    success_url = f"{APP_DOMAIN}/checkout/success?session_id={{CHECKOUT_SESSION_ID}}"
+    cancel_url = f"{APP_DOMAIN}/checkout/cancel"
+    try:
+        session = stripe.checkout.Session.create(
+            mode="subscription",
+            line_items=[{
+                "price_data": {
+                    "currency": p["currency"],
+                    "unit_amount": p["amount"],
+                    "recurring": {"interval": p["interval"]},
+                    "product_data": {"name": p["name"], "description": "Unlimited scans + priority OCR + recall alerts"},
+                },
+                "quantity": 1,
+            }],
+            success_url=success_url,
+            cancel_url=cancel_url,
+            client_reference_id=user["id"],
+            metadata={"userId": user["id"], "plan": body.plan},
+        )
+    except stripe.error.AuthenticationError:
+        # Stripe key is placeholder (e.g. dev env) — fall back to mock activation.
+        mock_id = f"cs_mock_{uuid.uuid4().hex[:16]}"
+        await db.mock_checkout_sessions.insert_one({
+            "id": mock_id, "userId": user["id"], "plan": body.plan,
+            "createdAt": now_iso(), "status": "complete",
+        })
+        return {
+            "checkout_url": f"{APP_DOMAIN}/checkout/success?session_id={mock_id}",
+            "session_id": mock_id,
+            "mock": True,
+        }
+    except Exception as e:
+        logger.exception("Stripe checkout failed")
+        raise HTTPException(500, f"Stripe error: {e}")
+    return {"checkout_url": session.url, "session_id": session.id}
+
+
+@api.get("/checkout/status")
+async def checkout_status(session_id: str, user: dict = Depends(get_current_user)):
+    """Confirm payment and activate subscription. Supports both real Stripe + mock dev sessions."""
+    # Mock session path (dev env without real Stripe key)
+    if session_id.startswith("cs_mock_"):
+        mock = await db.mock_checkout_sessions.find_one({"id": session_id, "userId": user["id"]}, {"_id": 0})
+        if not mock:
+            raise HTTPException(404, "Session not found")
+        plan = mock["plan"]
+        days = 30 if plan == "premium_monthly" else 365
+        end = (datetime.now(timezone.utc) + timedelta(days=days)).isoformat()
+        await db.subscriptions.update_one(
+            {"userId": user["id"]},
+            {"$set": {"plan": plan, "status": "active", "currentPeriodEnd": end, "userId": user["id"], "_mock": True}},
+            upsert=True,
+        )
+        return {"status": "paid", "activated": True, "plan": plan, "mock": True}
+
+    try:
+        session = stripe.checkout.Session.retrieve(session_id, expand=["subscription"])
+    except Exception as e:
+        raise HTTPException(500, f"Stripe retrieve failed: {e}")
+
+    if session.client_reference_id != user["id"]:
+        raise HTTPException(403, "Session does not belong to this user")
+
+    paid = session.payment_status == "paid" or (session.subscription and session.status == "complete")
+    if not paid:
+        return {"status": session.payment_status, "activated": False}
+
+    plan = session.metadata.get("plan") if session.metadata else "premium_monthly"
+    days = 30 if plan == "premium_monthly" else 365
+    end = (datetime.now(timezone.utc) + timedelta(days=days)).isoformat()
+    sub_id = session.subscription.id if hasattr(session.subscription, "id") else session.subscription
+
+    await db.subscriptions.update_one(
+        {"userId": user["id"]},
+        {"$set": {
+            "plan": plan, "status": "active",
+            "currentPeriodEnd": end,
+            "stripeCustomerId": session.customer if isinstance(session.customer, str) else (session.customer.id if session.customer else None),
+            "stripeSubscriptionId": sub_id if isinstance(sub_id, str) else None,
+            "userId": user["id"],
+        }},
+        upsert=True,
+    )
+    return {"status": "paid", "activated": True, "plan": plan}
 
 
 # ====================== Health ======================

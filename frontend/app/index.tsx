@@ -1,9 +1,11 @@
 import { Redirect } from "expo-router";
 import { useAuth } from "@/src/auth";
+import { useGoogleAuthCallback } from "@/src/hooks/useGoogleAuthCallback";
 import { View, ActivityIndicator, StyleSheet } from "react-native";
 import { colors } from "@/src/theme";
 
 export default function Index() {
+  useGoogleAuthCallback();
   const { loading, user } = useAuth();
   if (loading) {
     return (

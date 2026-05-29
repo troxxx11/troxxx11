@@ -7,6 +7,7 @@ import { Leaf } from "lucide-react-native";
 import { useAuth } from "@/src/auth";
 import { Button } from "@/src/components/Button";
 import { Input } from "@/src/components/Input";
+import { GoogleSignInButton } from "@/src/components/GoogleSignInButton";
 import { colors, spacing } from "@/src/theme";
 
 export default function Signup() {
@@ -49,6 +50,9 @@ export default function Signup() {
 
           <Button title="Create Account" onPress={submit} loading={loading} testID="signup-submit-button" />
 
+          <View style={styles.divider}><View style={styles.line} /><Text style={styles.or}>or</Text><View style={styles.line} /></View>
+          <GoogleSignInButton testID="signup-google-button" label="Sign up with Google" />
+
           <View style={styles.footer}>
             <Text style={{ color: colors.muted }}>Already have one? </Text>
             <Link href="/auth/login" asChild>
@@ -71,4 +75,7 @@ const styles = StyleSheet.create({
   err: { color: colors.dangerCrimson, marginBottom: spacing.md, textAlign: "center" },
   footer: { flexDirection: "row", justifyContent: "center", marginTop: spacing.lg },
   link: { color: colors.primary, fontWeight: "600" },
+  divider: { flexDirection: "row", alignItems: "center", marginVertical: spacing.md },
+  line: { flex: 1, height: 1, backgroundColor: colors.border },
+  or: { color: colors.muted, fontSize: 12, marginHorizontal: spacing.sm },
 });

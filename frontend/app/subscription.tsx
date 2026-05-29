@@ -1,8 +1,9 @@
 import React, { useEffect, useState } from "react";
-import { View, Text, StyleSheet, ScrollView, TouchableOpacity, Image } from "react-native";
+import { View, Text, StyleSheet, ScrollView, TouchableOpacity, Image, Platform } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useRouter } from "expo-router";
 import { ArrowLeft, Check, Crown } from "lucide-react-native";
+import * as WebBrowser from "expo-web-browser";
 
 import { useAuth, authedFetch } from "@/src/auth";
 import { Card } from "@/src/components/Card";
@@ -13,8 +14,9 @@ const SHIELD = "https://static.prod-images.emergentagent.com/jobs/5bde19a9-9ed9-
 
 export default function Subscription() {
   const router = useRouter();
-  const { token, subscription } = useAuth();
+  const { token, subscription, refresh } = useAuth();
   const [plans, setPlans] = useState<any[]>([]);
+  const [busyPlan, setBusyPlan] = useState<string | null>(null);
 
   useEffect(() => {
     (async () => {
@@ -24,6 +26,35 @@ export default function Subscription() {
       } catch {}
     })();
   }, [token]);
+
+  const startCheckout = async (planId: string) => {
+    setBusyPlan(planId);
+    try {
+      const res = await authedFetch(token!, "/api/checkout/subscription", {
+        method: "POST",
+        body: JSON.stringify({ plan: planId }),
+      });
+      const url = res.checkout_url;
+      const sid = res.session_id;
+      if (Platform.OS === "web") {
+        window.location.href = url;
+        return;
+      }
+      await WebBrowser.openBrowserAsync(url);
+      // After return, poll status (Stripe webhook would be more robust in prod)
+      try {
+        const status = await authedFetch(token!, `/api/checkout/status?session_id=${encodeURIComponent(sid)}`);
+        if (status.activated) {
+          await refresh();
+          alert("Premium activated. Welcome aboard!");
+        }
+      } catch {}
+    } catch (e: any) {
+      alert(`Checkout failed: ${e.message}`);
+    } finally {
+      setBusyPlan(null);
+    }
+  };
 
   const isPremium = subscription?.plan?.startsWith("premium");
 
@@ -56,7 +87,8 @@ export default function Subscription() {
               {!isFree && !current && (
                 <Button
                   title="Subscribe"
-                  onPress={() => alert("Payment flow integrates via Stripe / RevenueCat after store enrollment. Admin can manually grant premium for now.")}
+                  onPress={() => startCheckout(p.id)}
+                  loading={busyPlan === p.id}
                   testID={`subscribe-${p.id}`}
                   style={{ marginTop: spacing.md }}
                 />
@@ -65,7 +97,7 @@ export default function Subscription() {
           );
         })}
 
-        <Text style={styles.note}>Subscriptions handled by our admin team until App Store / Play Store enrollment completes. Contact support to upgrade.</Text>
+        <Text style={styles.note}>Powered by Stripe Checkout (test mode). Use card 4242 4242 4242 4242 with any future date and CVC to simulate payment.</Text>
       </ScrollView>
     </SafeAreaView>
   );

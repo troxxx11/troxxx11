@@ -32,6 +32,7 @@ type AuthState = {
   scanUsage: ScanUsage | null;
   signup: (name: string, email: string, password: string) => Promise<void>;
   login: (email: string, password: string) => Promise<void>;
+  loginWithGoogleSession: (sessionId: string) => Promise<void>;
   logout: () => Promise<void>;
   refresh: () => Promise<void>;
   markOnboarded: () => Promise<void>;
@@ -100,6 +101,17 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     await persist(j.token);
   };
 
+  const loginWithGoogleSession = async (sessionId: string) => {
+    const r = await fetch(`${BACKEND_URL}/api/auth/google/session`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ session_id: sessionId }),
+    });
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.detail || "Google login failed");
+    await persist(j.token);
+  };
+
   const logout = async () => {
     await storage.secureRemove(TOKEN_KEY);
     setToken(null);
@@ -122,7 +134,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   };
 
   return (
-    <Ctx.Provider value={{ loading, token, user, subscription, scanUsage, signup, login, logout, refresh, markOnboarded }}>
+    <Ctx.Provider value={{ loading, token, user, subscription, scanUsage, signup, login, loginWithGoogleSession, logout, refresh, markOnboarded }}>
       {children}
     </Ctx.Provider>
   );

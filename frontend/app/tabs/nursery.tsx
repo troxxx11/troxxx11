@@ -2,7 +2,7 @@ import React, { useEffect, useState, useCallback } from "react";
 import { View, Text, StyleSheet, FlatList, TouchableOpacity, RefreshControl, ActivityIndicator } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useFocusEffect, useRouter } from "expo-router";
-import { FolderHeart, ChevronRight } from "lucide-react-native";
+import { FolderHeart, ChevronRight, AlertTriangle } from "lucide-react-native";
 
 import { useAuth, authedFetch } from "@/src/auth";
 import { Card } from "@/src/components/Card";
@@ -19,17 +19,31 @@ export default function NurseryTab() {
   const { token } = useAuth();
   const router = useRouter();
   const [items, setItems] = useState<any[]>([]);
+  const [recalls, setRecalls] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
 
   const load = useCallback(async () => {
     try {
-      const list = await authedFetch(token!, "/api/scans?saved_only=true");
+      const [list, recallList] = await Promise.all([
+        authedFetch(token!, "/api/scans?saved_only=true"),
+        authedFetch(token!, "/api/recalls"),
+      ]);
       setItems(list);
+      setRecalls(recallList);
     } catch {}
     setLoading(false);
   }, [token]);
 
   useFocusEffect(useCallback(() => { load(); }, [load]));
+
+  // Match saved scans against recall keywords
+  const matchedRecalls = recalls.flatMap((r: any) => {
+    const matchedItems = items.filter((s: any) => {
+      const hay = (s.productName || "").toLowerCase();
+      return (r.keywords || []).some((k: string) => hay.includes((k || "").toLowerCase()));
+    });
+    return matchedItems.length > 0 ? [{ recall: r, scans: matchedItems }] : [];
+  });
 
   return (
     <SafeAreaView style={{ flex: 1, backgroundColor: colors.background }} edges={["top"]}>
@@ -51,6 +65,27 @@ export default function NurseryTab() {
           keyExtractor={(it) => it.id}
           contentContainerStyle={{ padding: spacing.lg, gap: spacing.sm }}
           refreshControl={<RefreshControl refreshing={false} onRefresh={load} tintColor={colors.primary} />}
+          ListHeaderComponent={
+            matchedRecalls.length > 0 ? (
+              <View testID="recall-banner-list" style={{ marginBottom: spacing.md }}>
+                {matchedRecalls.map(({ recall, scans }: any) => (
+                  <Card key={recall.id} style={styles.recallCard} testID={`recall-banner-${recall.id}`}>
+                    <View style={styles.recallHead}>
+                      <AlertTriangle color={colors.dangerCrimson} size={20} />
+                      <Text style={styles.recallTitle}>Recall alert</Text>
+                      <View style={[styles.sevBadge, recall.severity === "high" ? { backgroundColor: colors.dangerCrimson } : { backgroundColor: colors.warningAmber }]}>
+                        <Text style={styles.sevText}>{recall.severity}</Text>
+                      </View>
+                    </View>
+                    <Text style={styles.recallName}>{recall.productName}</Text>
+                    <Text style={styles.recallDesc}>{recall.description}</Text>
+                    <Text style={styles.recallMeta}>Source: {recall.source} • {recall.region}</Text>
+                    <Text style={styles.recallMatched}>Matches {scans.length} saved scan{scans.length > 1 ? "s" : ""} in your Nursery.</Text>
+                  </Card>
+                ))}
+              </View>
+            ) : null
+          }
           renderItem={({ item }) => (
             <TouchableOpacity testID={`nursery-item-${item.id}`} onPress={() => router.push(`/scan-result/${item.id}`)}>
               <Card>
