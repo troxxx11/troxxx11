@@ -1,0 +1,94 @@
+{
+  "project_name": "SproutScan",
+  "platform": "React Native Expo",
+  "theme": "Light",
+  "archetype": "Organic & Earthy",
+  "design_principles": [
+    "Trustworthy, calm, parent-friendly aesthetic",
+    "Nature/sprout/seedling visual motif",
+    "No generic AI slop - hero color is sage green",
+    "Result screen must feel reassuring, not alarming"
+  ],
+  "colors": {
+    "primary": "#6B9E7A",
+    "background": "#FAFAF7",
+    "headers": "#2D4A3E",
+    "body_text": "#4A4A4A",
+    "muted_text": "#8E8E93",
+    "safe_green": "#4CAF50",
+    "warning_amber": "#FF9800",
+    "danger_crimson": "#E53935",
+    "white": "#FFFFFF"
+  },
+  "spacing_grid": [4, 8, 16, 24, 32, 48],
+  "border_radius": {
+    "sm": 8,
+    "md": 12,
+    "lg": 16,
+    "full": 9999
+  },
+  "typography": {
+    "headings": {
+      "fontFamily": "Outfit, sans-serif",
+      "weight": "bold",
+      "color": "#2D4A3E"
+    },
+    "body": {
+      "fontFamily": "Nunito, sans-serif",
+      "weight": "regular",
+      "color": "#4A4A4A"
+    }
+  },
+  "components": {
+    "cards": {
+      "backgroundColor": "#FFFFFF",
+      "borderRadius": 16,
+      "padding": 16,
+      "shadowColor": "#2D4A3E",
+      "shadowOffset": { "width": 0, "height": 4 },
+      "shadowOpacity": 0.08,
+      "shadowRadius": 12,
+      "elevation": 3
+    },
+    "buttons": {
+      "primary": {
+        "backgroundColor": "#6B9E7A",
+        "borderRadius": 9999,
+        "paddingVertical": 16,
+        "paddingHorizontal": 32,
+        "alignItems": "center"
+      }
+    }
+  },
+  "media_urls": {
+    "onboarding_illustration": {
+      "url": "https://static.prod-images.emergentagent.com/jobs/5bde19a9-9ed9-464a-888f-579069a0f2c6/images/b1ac400bd4ddd4f07a41753540676562f1e02a80490a49d7a5e5a3548ad5c52b.png",
+      "description": "A minimalist vector illustration of a parent holding a toddler's hand, surrounded by abstract leaves.",
+      "usage": "Use as the hero image on the Welcome / Onboarding screen."
+    },
+    "premium_shield": {
+      "url": "https://static.prod-images.emergentagent.com/jobs/5bde19a9-9ed9-464a-888f-579069a0f2c6/images/935c289342de36e7a92ddaad15323c4e2a70c9ce6e80a10341ed2f1681250de6.png",
+      "description": "3D/premium vector illustration of a protective shield with a growing seedling inside.",
+      "usage": "Use as the main graphic on the Subscription Paywall screen."
+    },
+    "info_hero_image": {
+      "url": "https://images.unsplash.com/photo-1725947275728-e91ab9293aa9?crop=entropy&cs=srgb&fm=jpg&ixid=M3w3NTY2ODh8MHwxfHNlYXJjaHwxfHxoYXBweSUyMHBhcmVudCUyMGNoaWxkJTIwbmF0dXJlJTIwZ3JlZW58ZW58MHx8fHwxNzgwMDk0ODMyfDA&ixlib=rb-4.1.0&q=85",
+      "description": "A woman holding a child in a field.",
+      "usage": "Use as header background for Info screens (How it works, Why SproutScan)."
+    }
+  },
+  "iconography": {
+    "library": "lucide-react-native",
+    "rules": "No emojis. Use icons like Leaf (Primary motif), ShieldCheck (Safe), AlertTriangle (Warning), Ban (Danger), ScanLine (Camera/Scan tab)."
+  },
+  "testing": {
+    "data_testid_rule": "All interactive and key informational elements MUST include a 'testID' (React Native equivalent of data-testid) attribute. Example: testID='scan-capture-button'."
+  },
+  "instructions_to_main_agent": [
+    "Strictly use the exact colors specified in the 'colors' object. Do not deviate.",
+    "Implement the bottom tab navigation with 4 tabs: Scan (Camera icon), Nursery (History/List icon), Profile (User icon), More (Settings icon).",
+    "Scan Result screen must feature a large score circle (0-100) that dynamically changes border color to green, amber, or crimson based on safety tier.",
+    "Do not use generic AI tech visuals; rely heavily on the sage green palette and leaf/sprout motifs to emphasize organic safety.",
+    "Add testID props to all interactive elements for automated testing."
+  ]
+}
