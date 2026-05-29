@@ -466,25 +466,105 @@ async def analyze_scan(body: ScanAnalyzeIn, user: dict = Depends(get_current_use
 
 @api.post("/scans/barcode")
 async def barcode_scan(body: BarcodeIn, user: dict = Depends(get_current_user)):
-    # OpenFoodFacts then OpenBeautyFacts
-    product_name, ingredients, ptype = "Unknown product", "", "unknown"
+    """Waterfall barcode lookup: OFF → OBF → OPF → USDA → Gemini fallback.
+    Free APIs do NOT consume scan quota. Gemini fallback DOES.
+    """
+    barcode = body.barcode.strip()
+    product_name, ingredients, ptype, source_label = "Unknown product", "", "unknown", "unknown"
+    quota_consumed = False
+
     async with httpx.AsyncClient(timeout=15) as c:
-        for base, t in [("https://world.openfoodfacts.org", "food"), ("https://world.openbeautyfacts.org", "cosmetics")]:
+        # Layer 1-3: Open*Facts (free, instant)
+        layers = [
+            ("https://world.openfoodfacts.org", "food", "OpenFoodFacts"),
+            ("https://world.openbeautyfacts.org", "cosmetics", "OpenBeautyFacts"),
+            ("https://world.openproductsfacts.org", "general", "OpenProductsFacts"),
+        ]
+        for base, t, label in layers:
             try:
-                r = await c.get(f"{base}/api/v2/product/{body.barcode}.json")
+                r = await c.get(f"{base}/api/v2/product/{barcode}.json")
                 if r.status_code == 200:
                     j = r.json()
                     if j.get("status") == 1 and j.get("product"):
                         p = j["product"]
-                        product_name = p.get("product_name") or p.get("generic_name") or "Unknown product"
-                        ingredients = p.get("ingredients_text") or ""
-                        ptype = t
-                        break
+                        name = p.get("product_name") or p.get("generic_name") or ""
+                        ing = p.get("ingredients_text") or ""
+                        if name or ing:
+                            product_name = name or "Unknown product"
+                            ingredients = ing
+                            ptype = t
+                            source_label = label
+                            break
             except Exception as e:
-                logger.warning(f"Barcode lookup failed: {e}")
-    scan = await build_scan_record(user["id"], body.childId, product_name, ptype, ingredients, "high" if ingredients else "low", "barcode")
+                logger.warning(f"{label} lookup failed: {e}")
+
+        # Layer 4: USDA FoodData Central (US food gap-fill, free API)
+        if not ingredients:
+            try:
+                key = os.environ.get("USDA_API_KEY", "DEMO_KEY")
+                r = await c.get(f"https://api.nal.usda.gov/fdc/v1/foods/search",
+                                params={"query": barcode, "api_key": key, "pageSize": 1})
+                if r.status_code == 200:
+                    j = r.json()
+                    foods = j.get("foods") or []
+                    if foods:
+                        f0 = foods[0]
+                        product_name = f0.get("description") or product_name
+                        ingredients = f0.get("ingredients") or ""
+                        if ingredients:
+                            ptype = "food"
+                            source_label = "USDA FoodData Central"
+            except Exception as e:
+                logger.warning(f"USDA lookup failed: {e}")
+
+    # Layer 5: Gemini fallback (consumes quota — only if all above failed)
+    if not ingredients:
+        quota = await check_scan_quota(user["id"])
+        if not quota["is_premium"] and quota["count"] >= FREE_SCAN_LIMIT:
+            raise HTTPException(402, "Barcode not found in open databases and free quota reached. Upgrade for AI deep-lookup.")
+        try:
+            chat = LlmChat(
+                api_key=EMERGENT_LLM_KEY,
+                session_id=f"barcode-{uuid.uuid4()}",
+                system_message=(
+                    "You are a product database. Given a barcode number, identify the product if possible "
+                    "and list its ingredients. Respond ONLY in JSON with keys: "
+                    "product_name (string or null), product_type (food|cosmetics|cleaning|textile|unknown), "
+                    "ingredients (string, comma-separated, or empty), confidence (high|medium|low). "
+                    "If you cannot identify the product, return empty ingredients and confidence='low'. No commentary."
+                ),
+            ).with_model("gemini", "gemini-2.5-flash")
+            msg = UserMessage(text=f"Barcode: {barcode}\nIdentify and list ingredients in JSON.")
+            raw = str(await chat.send_message(msg)).strip()
+            if raw.startswith("```"):
+                raw = raw.strip("`")
+                if raw.lower().startswith("json"):
+                    raw = raw[4:].strip()
+            import json
+            try:
+                data = json.loads(raw)
+            except Exception:
+                try:
+                    s = raw.index("{"); e = raw.rindex("}") + 1
+                    data = json.loads(raw[s:e])
+                except Exception:
+                    data = {}
+            product_name = data.get("product_name") or product_name
+            ingredients = data.get("ingredients") or ""
+            ptype = data.get("product_type") or ptype
+            if ingredients:
+                source_label = "Gemini deep-lookup"
+                quota_consumed = True
+        except Exception as e:
+            logger.warning(f"Gemini barcode lookup failed: {e}")
+
+    scan = await build_scan_record(
+        user["id"], body.childId, product_name, ptype, ingredients,
+        "high" if ingredients else "low", f"barcode:{source_label}",
+    )
     await db.scans.insert_one({**scan})
-    # Barcode scans do NOT consume quota
+    if quota_consumed:
+        await increment_scan_count(user["id"])
     return strip_id(scan)
 
 
@@ -617,10 +697,51 @@ async def list_corrections(user: dict = Depends(get_current_user)):
 
 
 # ====================== Recalls ======================
+async def fetch_openfda_recalls(limit: int = 25) -> list[dict]:
+    """Pull recent FDA food recalls (free, no key required)."""
+    out = []
+    async with httpx.AsyncClient(timeout=15) as c:
+        try:
+            r = await c.get(
+                "https://api.fda.gov/food/enforcement.json",
+                params={"limit": limit, "sort": "recall_initiation_date:desc"},
+            )
+            if r.status_code == 200:
+                for rec in r.json().get("results", []):
+                    classification = (rec.get("classification") or "").lower()
+                    severity = "high" if "class i" in classification and "ii" not in classification else \
+                               ("medium" if "class ii" in classification else "low")
+                    product_desc = rec.get("product_description") or "Unknown food product"
+                    keywords = []
+                    for src in [rec.get("recalling_firm"), product_desc]:
+                        if src:
+                            for tok in src.lower().split():
+                                if len(tok) > 3 and tok.isalpha():
+                                    keywords.append(tok)
+                    out.append({
+                        "id": rec.get("recall_number") or str(uuid.uuid4()),
+                        "productName": product_desc[:200],
+                        "keywords": list({*keywords[:8]}),
+                        "severity": severity,
+                        "source": "FDA Enforcement",
+                        "region": rec.get("country") or "US",
+                        "description": (rec.get("reason_for_recall") or "")[:300],
+                        "recallDate": rec.get("recall_initiation_date"),
+                        "createdAt": now_iso(),
+                    })
+        except Exception as e:
+            logger.warning(f"OpenFDA fetch failed: {e}")
+    return out
+
+
 @api.get("/recalls")
-async def list_recalls(_user: dict = Depends(get_current_user)):
-    cur = db.recalls.find({}, {"_id": 0}).sort("createdAt", -1)
-    return await cur.to_list(200)
+async def list_recalls(refresh: bool = False, _user: dict = Depends(get_current_user)):
+    if refresh:
+        live = await fetch_openfda_recalls(limit=25)
+        for r in live:
+            await db.recalls.update_one({"id": r["id"]}, {"$set": r}, upsert=True)
+    cur = db.recalls.find({}, {"_id": 0}).sort("createdAt", -1).limit(50)
+    return await cur.to_list(50)
 
 
 # ====================== Google Auth (Emergent) ======================
@@ -808,10 +929,10 @@ async def startup():
         if existing.get("role") != "admin":
             await db.users.update_one({"id": existing["id"]}, {"$set": {"role": "admin"}})
 
-    # Seed sample recalls
+    # Seed sample recalls + try to pull live OpenFDA recalls
     if await db.recalls.count_documents({}) == 0:
         await db.recalls.insert_many([
-            {"id": str(uuid.uuid4()), "productName": "Brand X Baby Wipes (Lot 2025-04)", "keywords": ["wipes", "brand x"],
+            {"id": str(uuid.uuid4()), "productName": "Brand X Baby Wipes (Lot 2025-04)", "keywords": ["wipes", "brand"],
              "severity": "high", "source": "EU RAPEX", "region": "EU",
              "description": "Methylisothiazolinone contamination above legal limit.", "createdAt": now_iso()},
             {"id": str(uuid.uuid4()), "productName": "Acme Toddler Snack Bars", "keywords": ["snack", "acme"],
@@ -819,6 +940,14 @@ async def startup():
              "description": "Undeclared milk allergen.", "createdAt": now_iso()},
         ])
         logger.info("Seeded recall alerts")
+    # Pull live FDA recalls on startup (non-fatal if it fails)
+    try:
+        live = await fetch_openfda_recalls(limit=25)
+        for r in live:
+            await db.recalls.update_one({"id": r["id"]}, {"$set": r}, upsert=True)
+        logger.info(f"Refreshed {len(live)} live FDA recalls")
+    except Exception as e:
+        logger.warning(f"Startup OpenFDA refresh failed: {e}")
 
 
 @app.on_event("shutdown")

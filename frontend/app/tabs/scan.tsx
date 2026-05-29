@@ -4,7 +4,7 @@ import { SafeAreaView } from "react-native-safe-area-context";
 import { useRouter } from "expo-router";
 import * as ImagePicker from "expo-image-picker";
 import * as ImageManipulator from "expo-image-manipulator";
-import { ScanLine, ImageIcon, Camera as CameraIcon, Leaf, Sparkles } from "lucide-react-native";
+import { ScanLine, ImageIcon, Camera as CameraIcon, Leaf, Sparkles, Barcode } from "lucide-react-native";
 
 import { useAuth, authedFetch } from "@/src/auth";
 import { Card } from "@/src/components/Card";
@@ -118,13 +118,21 @@ export default function ScanTab() {
 
         {error && <Text style={styles.err}>{error}</Text>}
 
-        <Button title={busy ? "Analyzing..." : "Take Photo"} onPress={() => pickAndScan("camera")} loading={busy} testID="scan-camera-button" />
+        <Button title={busy ? "Analyzing..." : "Take Photo of Label"} onPress={() => pickAndScan("camera")} loading={busy} testID="scan-camera-button" />
+        <View style={{ height: spacing.sm }} />
+        <Button
+          title="Scan Barcode"
+          onPress={() => router.push({ pathname: "/barcode-scan", params: childId ? { childId } : {} })}
+          variant="secondary"
+          disabled={busy}
+          testID="scan-barcode-button"
+        />
         <View style={{ height: spacing.sm }} />
         <Button title="Choose from Library" onPress={() => pickAndScan("gallery")} variant="secondary" disabled={busy} testID="scan-gallery-button" />
 
         <View style={styles.tipRow}>
           <Sparkles color={colors.primary} size={16} />
-          <Text style={styles.tip}>Tip: Center the ingredient list, good lighting, no glare.</Text>
+          <Text style={styles.tip}>Tip: Barcode scans are free — they don't count toward your monthly quota.</Text>
         </View>
       </ScrollView>
     </SafeAreaView>

@@ -26,7 +26,7 @@ export default function NurseryTab() {
     try {
       const [list, recallList] = await Promise.all([
         authedFetch(token!, "/api/scans?saved_only=true"),
-        authedFetch(token!, "/api/recalls"),
+        authedFetch(token!, "/api/recalls?refresh=true"),
       ]);
       setItems(list);
       setRecalls(recallList);

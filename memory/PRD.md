@@ -10,6 +10,20 @@ Mobile app for parents of children 0–10: scan a product label, get a determini
 - Hazard DB: ~30 hardcoded entries (EU 1223/2009, REACH, FDA, EFSA)
 - Scoring: Pure deterministic — start 100, deduct for banned (-25)/restricted (-15)/warning (-10)/allergen (-20)
 
+## Open-source data sources
+- **OpenFoodFacts** (barcode → food)
+- **OpenBeautyFacts** (barcode → cosmetics)
+- **OpenProductsFacts** (barcode → general consumer goods)
+- **USDA FoodData Central** (US food gap-fill, `USDA_API_KEY` env, defaults to `DEMO_KEY`)
+- **OpenFDA Enforcement** (live food recalls, no key required) — refreshed on backend startup and on each Nursery focus
+- **Gemini 2.5 Flash deep-lookup** — last-resort barcode identification when all open APIs fail (consumes 1 scan quota credit)
+
+## Barcode scanning UX
+`tabs/scan` has three CTAs:
+1. **Take Photo of Label** → photo → Gemini OCR → score (consumes 1 credit)
+2. **Scan Barcode** → opens `/barcode-scan` live `expo-camera` scanner (EAN-13/8, UPC-A/E, Code-128/39, QR) → instant lookup via waterfall → result screen (free for first 4 layers, 1 credit only if Gemini fallback needed)
+3. **Choose from Library** → photo OCR
+
 ## Implemented Screens
 - `auth/login`, `auth/signup` — JWT email/password **+ Emergent Google Auth one-tap button**
 - `onboarding/welcome`, `onboarding/add-child`, `onboarding/permissions`
