@@ -419,17 +419,35 @@ def match_allergens(ingredients_text: str, child_allergies: list[str]) -> list[d
     return matches
 
 
-def compute_score(flagged: list[dict], allergen_matches: list[dict], has_ingredients: bool) -> tuple[int, str, str]:
-    """Returns (score, color, band_label). Score -1 means incomplete."""
+def compute_score(flagged: list[dict], allergen_matches: list[dict], has_ingredients: bool,
+                  child_age_years: Optional[float] = None, is_pregnancy: bool = False) -> tuple[int, str, str]:
+    """Returns (score, color, band_label). Score -1 means incomplete.
+    Age & pregnancy mode escalate hazard severity per EU pediatric/prenatal guidance.
+    """
     if not has_ingredients:
         return -1, "gray", "Incomplete — unable to assess"
     score = 100
     for f in flagged:
-        if f["severity"] == "banned":
+        sev = f["severity"]
+        # Pregnancy mode: pregnancy-unsafe hazards escalate to restricted minimum
+        if is_pregnancy and f.get("pregnancy_unsafe"):
+            if sev == "warning":
+                sev = "restricted"
+        # Age-based escalation
+        if child_age_years is not None:
+            if child_age_years < 1:
+                if sev == "warning":
+                    sev = "restricted"
+                elif sev == "restricted":
+                    sev = "banned"
+            elif child_age_years < 3:
+                if sev == "warning":
+                    sev = "restricted"
+        if sev == "banned":
             score -= 25
-        elif f["severity"] == "restricted":
+        elif sev == "restricted":
             score -= 15
-        elif f["severity"] == "warning":
+        else:
             score -= 10
     score -= 20 * len(allergen_matches)
     score = max(0, score)
@@ -438,6 +456,101 @@ def compute_score(flagged: list[dict], allergen_matches: list[dict], has_ingredi
     if score >= 40:
         return score, "amber", "Some concerns found"
     return score, "crimson", "Not recommended"
+
+
+# ============ PREGNANCY-SPECIFIC HAZARDS ============
+PREGNANCY_HAZARDS: list[dict] = [
+    {"id": "p_retinol", "names": ["retinol", "retinyl palmitate", "retinyl acetate", "retinaldehyde", "tretinoin", "isotretinoin"],
+     "severity": "banned", "reason": "Vitamin A derivative — high doses linked to birth defects",
+     "regulation": "FDA Pregnancy Category — avoid in topical and oral form", "pregnancy_unsafe": True},
+    {"id": "p_salicylic", "names": ["salicylic acid", "beta hydroxy acid", " bha "],
+     "severity": "warning", "reason": "Avoid high-concentration BHA during pregnancy",
+     "regulation": "ACOG Pregnancy Skincare Guidance", "pregnancy_unsafe": True},
+    {"id": "p_hydroquinone_preg", "names": ["hydroquinone"],
+     "severity": "banned", "reason": "High systemic absorption — avoid during pregnancy",
+     "regulation": "ACOG / FDA Advisory", "pregnancy_unsafe": True},
+    {"id": "p_formaldehyde_preg", "names": ["formaldehyde", "formalin"],
+     "severity": "banned", "reason": "Carcinogen — strictly avoid during pregnancy",
+     "regulation": "ACOG Prenatal Exposure Guidance", "pregnancy_unsafe": True},
+    {"id": "p_aluminum_chloride_preg", "names": ["aluminium chloride", "aluminum chloride"],
+     "severity": "warning", "reason": "Avoid high-dose aluminum antiperspirants in pregnancy",
+     "regulation": "EU SCCS Advisory", "pregnancy_unsafe": True},
+    {"id": "p_high_mercury_fish", "names": ["swordfish", "shark", "king mackerel", "tilefish"],
+     "severity": "banned", "reason": "High-mercury fish — avoid during pregnancy",
+     "regulation": "FDA/EPA Joint Advisory 2024", "pregnancy_unsafe": True},
+    {"id": "p_raw_fish", "names": ["raw fish", "sushi", "sashimi"],
+     "severity": "warning", "reason": "Listeria/parasite risk — cook to 63°C",
+     "regulation": "FSA Pregnancy Food Safety", "pregnancy_unsafe": True},
+    {"id": "p_unpasteurized", "names": ["unpasteurized", "raw milk", "raw cheese"],
+     "severity": "banned", "reason": "Listeria contamination risk",
+     "regulation": "FSA/CDC Pregnancy Food Safety", "pregnancy_unsafe": True},
+    {"id": "p_deli_meat", "names": ["deli meat", "lunch meat", "pâté", "pate", "prosciutto"],
+     "severity": "warning", "reason": "Listeria risk — heat to steaming before eating",
+     "regulation": "CDC Pregnancy Food Safety", "pregnancy_unsafe": True},
+    {"id": "p_alcohol", "names": ["alcohol", "ethanol", "wine", "beer"],
+     "severity": "banned", "reason": "No safe level during pregnancy",
+     "regulation": "WHO Pregnancy Guideline", "pregnancy_unsafe": True},
+    {"id": "p_caffeine_high", "names": ["caffeine"],
+     "severity": "warning", "reason": "Limit to <200mg/day during pregnancy",
+     "regulation": "ACOG Pregnancy Caffeine Guidance", "pregnancy_unsafe": True},
+    {"id": "p_phthalates_preg", "names": ["phthalate"],
+     "severity": "banned", "reason": "Endocrine disruptor — avoid during pregnancy",
+     "regulation": "REACH Annex XVII / ACOG", "pregnancy_unsafe": True},
+    {"id": "p_bpa_preg", "names": [" bpa ", "bisphenol a", " bps ", "bisphenol s"],
+     "severity": "restricted", "reason": "Endocrine disruptor — minimize during pregnancy",
+     "regulation": "EFSA 2023 Re-evaluation", "pregnancy_unsafe": True},
+    {"id": "p_essential_oils_pregnancy", "names": ["sage oil", "rosemary oil", "wormwood", "pennyroyal"],
+     "severity": "banned", "reason": "Essential oils contraindicated in pregnancy",
+     "regulation": "International Federation of Aromatherapists", "pregnancy_unsafe": True},
+    {"id": "p_chemical_sunscreens", "names": ["oxybenzone", "octinoxate"],
+     "severity": "restricted", "reason": "Endocrine disruptors — prefer mineral sunscreens during pregnancy",
+     "regulation": "ACOG Pregnancy Skincare", "pregnancy_unsafe": True},
+]
+
+
+def match_hazards_with_mode(ingredients_text: str, is_pregnancy: bool = False) -> list[dict]:
+    """Match against main hazard DB + (optionally) pregnancy hazards. Marks pregnancy_unsafe flag."""
+    text = " " + ingredients_text.lower() + " "
+    found = []
+    seen = set()
+    # Tag main hazards that also appear in pregnancy list
+    preg_ids_by_name = {}
+    for ph in PREGNANCY_HAZARDS:
+        for n in ph["names"]:
+            preg_ids_by_name[n.lower()] = ph
+    for h in HAZARDS:
+        for n in h["names"]:
+            if n.lower() in text and h["id"] not in seen:
+                preg_flag = any(pn in (m.lower() for m in [n]) for pn in preg_ids_by_name) or \
+                            any(pn in n.lower() for pn in preg_ids_by_name.keys())
+                found.append({
+                    "id": h["id"],
+                    "name": n.strip(),
+                    "severity": h["severity"],
+                    "reason": h["reason"],
+                    "regulation": h["regulation"],
+                    "pregnancy_unsafe": preg_flag,
+                })
+                seen.add(h["id"])
+                break
+    # Add pregnancy-only hazards (only when in pregnancy mode)
+    if is_pregnancy:
+        for h in PREGNANCY_HAZARDS:
+            if h["id"] in seen:
+                continue
+            for n in h["names"]:
+                if n.lower() in text:
+                    found.append({
+                        "id": h["id"],
+                        "name": n.strip(),
+                        "severity": h["severity"],
+                        "reason": h["reason"],
+                        "regulation": h["regulation"],
+                        "pregnancy_unsafe": True,
+                    })
+                    seen.add(h["id"])
+                    break
+    return found
 
 
 # Curated swap suggestions

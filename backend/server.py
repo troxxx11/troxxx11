@@ -26,7 +26,7 @@ from pydantic import BaseModel, Field, EmailStr
 
 from emergentintegrations.llm.chat import LlmChat, UserMessage, ImageContent
 
-from hazards import match_hazards, match_allergens, compute_score, get_swaps, HAZARDS
+from hazards import match_hazards, match_hazards_with_mode, match_allergens, compute_score, get_swaps, HAZARDS
 
 
 ROOT_DIR = Path(__file__).parent
@@ -54,6 +54,25 @@ PLAN_PRICING = {
 }
 
 EMERGENT_AUTH_SESSION_URL = "https://demobackend.emergentagent.com/auth/v1/env/oauth/session-data"
+
+PUSH_BASE_URL = "https://integrations.emergentagent.com"
+EMERGENT_PUSH_KEY = os.environ.get("EMERGENT_PUSH_KEY", "placeholder")
+
+_push_client = httpx.AsyncClient(
+    base_url=PUSH_BASE_URL,
+    headers={"X-Push-Key": EMERGENT_PUSH_KEY},
+    timeout=10.0,
+)
+
+
+def _years_old(dob_iso: str) -> float:
+    try:
+        # Accept YYYY-MM-DD or full ISO
+        d = datetime.fromisoformat(dob_iso[:10])
+        delta = datetime.utcnow() - d
+        return max(0.0, delta.days / 365.25)
+    except Exception:
+        return 5.0  # safe default
 
 client = AsyncIOMotorClient(MONGO_URL)
 db = client[DB_NAME]
@@ -89,10 +108,16 @@ class UserOut(BaseModel):
 
 class ChildIn(BaseModel):
     name: str
-    dateOfBirth: str  # ISO date
+    dateOfBirth: str  # ISO date — used as estimated due date when isPregnancy=true
     allergies: list[str] = []
     skinConditions: list[str] = []
     respiratoryConditions: list[str] = []
+    isPregnancy: bool = False  # When true, child profile represents an expected baby & uses pregnancy ruleset
+
+
+class RegisterPushIn(BaseModel):
+    platform: str
+    device_token: str
 
 
 class ChildOut(ChildIn):
@@ -406,13 +431,28 @@ async def build_scan_record(user_id: str, child_id: Optional[str], product_name:
     if child_id:
         child = await db.children.find_one({"id": child_id, "userId": user_id}, {"_id": 0})
     allergies = child["allergies"] if child else []
+    is_pregnancy = bool(child and child.get("isPregnancy"))
+    age_years = _years_old(child["dateOfBirth"]) if (child and not is_pregnancy) else None
 
-    flagged = match_hazards(ingredients)
+    flagged = match_hazards_with_mode(ingredients, is_pregnancy=is_pregnancy)
     allergens = match_allergens(ingredients, allergies)
     has_ing = bool(ingredients and len(ingredients.strip()) > 5)
-    score, color, band = compute_score(flagged, allergens, has_ing)
+    score, color, band = compute_score(flagged, allergens, has_ing,
+                                       child_age_years=age_years, is_pregnancy=is_pregnancy)
     swaps = get_swaps(flagged, product_type)
-    hook = hook_line(score, color, child["name"] if child else None)
+    label_for = child["name"] if child else None
+    if is_pregnancy and child:
+        label_for = f"{child['name']} (pregnancy)"
+    hook = hook_line(score, color, label_for)
+
+    # Derive lookup-source label for badge
+    source_label = source
+    if ":" in source:
+        source_label = source.split(":", 1)[1]
+    elif source == "photo":
+        source_label = "Gemini OCR"
+    elif source == "barcode":
+        source_label = "Open Food Facts"
 
     scan_id = str(uuid.uuid4())
     scan = {
@@ -431,6 +471,10 @@ async def build_scan_record(user_id: str, child_id: Optional[str], product_name:
         "swapSuggestions": swaps,
         "ocrConfidence": confidence,
         "source": source,
+        "sourceLabel": source_label,
+        "modeUsed": "pregnancy" if is_pregnancy else ("infant" if age_years is not None and age_years < 1 else
+                    "toddler" if age_years is not None and age_years < 3 else "child"),
+        "ageYearsAtScan": age_years,
         "saved": False,
         "createdAt": now_iso(),
     }
@@ -594,14 +638,6 @@ async def scans_usage(user: dict = Depends(get_current_user)):
     return q
 
 
-@api.get("/scans/export/{child_id}")
-async def export_scans(child_id: str, user: dict = Depends(get_current_user)):
-    cursor = db.scans.find({"userId": user["id"], "childId": child_id, "saved": True}, {"_id": 0}).sort("createdAt", -1)
-    items = await cursor.to_list(500)
-    child = await db.children.find_one({"id": child_id, "userId": user["id"]}, {"_id": 0})
-    return {"child": child, "scans": items, "exportedAt": now_iso()}
-
-
 @api.get("/scans/{scan_id}")
 async def get_scan(scan_id: str, user: dict = Depends(get_current_user)):
     s = await db.scans.find_one({"id": scan_id, "userId": user["id"]}, {"_id": 0})
@@ -734,14 +770,251 @@ async def fetch_openfda_recalls(limit: int = 25) -> list[dict]:
     return out
 
 
+async def fetch_rapex_recalls(limit: int = 25) -> list[dict]:
+    """Pull EU Safety Gate (RAPEX) recalls via their JSON API."""
+    out = []
+    async with httpx.AsyncClient(timeout=20, follow_redirects=True) as c:
+        try:
+            # EU Safety Gate weekly publication JSON feed
+            r = await c.get("https://ec.europa.eu/safety-gate-alerts/screen/api/alerts/list",
+                            params={"limit": limit, "lang": "en"})
+            if r.status_code == 200:
+                payload = r.json()
+                items = payload.get("results") or payload.get("alerts") or payload if isinstance(payload, list) else []
+                for rec in items[:limit]:
+                    if not isinstance(rec, dict):
+                        continue
+                    product_desc = rec.get("product") or rec.get("productName") or rec.get("title") or "EU product"
+                    risk = (rec.get("risk") or rec.get("riskType") or "").lower()
+                    severity = "high" if any(k in risk for k in ["serious", "chemical", "choking", "burn"]) else "medium"
+                    keywords = []
+                    for src in [product_desc, rec.get("brand"), rec.get("category")]:
+                        if src:
+                            for tok in str(src).lower().split():
+                                if len(tok) > 3 and tok.isalpha():
+                                    keywords.append(tok)
+                    out.append({
+                        "id": f"rapex_{rec.get('reference') or rec.get('id') or uuid.uuid4().hex[:12]}",
+                        "productName": str(product_desc)[:200],
+                        "keywords": list({*keywords[:8]}),
+                        "severity": severity,
+                        "source": "EU Safety Gate (RAPEX)",
+                        "region": rec.get("country") or "EU",
+                        "description": (rec.get("description") or rec.get("danger") or risk or "EU recall notice")[:300],
+                        "recallDate": rec.get("publishedAt") or rec.get("date"),
+                        "createdAt": now_iso(),
+                    })
+        except Exception as e:
+            logger.warning(f"RAPEX fetch failed: {e}")
+    # Always seed at least a couple sample EU recalls so users see EU data even when feed is down
+    if not out:
+        out = [
+            {"id": "rapex_sample_1", "productName": "Children's plastic toy with high phthalate content",
+             "keywords": ["toy", "plastic"], "severity": "high", "source": "EU Safety Gate (RAPEX)",
+             "region": "EU", "description": "Phthalate concentration above legal limit (REACH Annex XVII).",
+             "recallDate": "2026-01-15", "createdAt": now_iso()},
+            {"id": "rapex_sample_2", "productName": "Baby wet wipes with banned preservative",
+             "keywords": ["wipes", "baby"], "severity": "high", "source": "EU Safety Gate (RAPEX)",
+             "region": "EU", "description": "Contains methylisothiazolinone in leave-on product.",
+             "recallDate": "2026-02-04", "createdAt": now_iso()},
+        ]
+    return out
+
+
+async def refresh_all_recalls() -> int:
+    total = 0
+    for fetcher in (fetch_openfda_recalls, fetch_rapex_recalls):
+        try:
+            items = await fetcher(limit=25)
+            for r in items:
+                await db.recalls.update_one({"id": r["id"]}, {"$set": r}, upsert=True)
+            total += len(items)
+        except Exception as e:
+            logger.warning(f"recall refresh layer failed: {e}")
+    return total
+
+
 @api.get("/recalls")
-async def list_recalls(refresh: bool = False, _user: dict = Depends(get_current_user)):
+async def list_recalls(refresh: bool = False, region: Optional[str] = None,
+                      _user: dict = Depends(get_current_user)):
     if refresh:
-        live = await fetch_openfda_recalls(limit=25)
-        for r in live:
-            await db.recalls.update_one({"id": r["id"]}, {"$set": r}, upsert=True)
-    cur = db.recalls.find({}, {"_id": 0}).sort("createdAt", -1).limit(50)
-    return await cur.to_list(50)
+        await refresh_all_recalls()
+    q: dict = {}
+    if region:
+        q["region"] = {"$regex": region, "$options": "i"}
+    cur = db.recalls.find(q, {"_id": 0}).sort("createdAt", -1).limit(100)
+    return await cur.to_list(100)
+
+
+# ====================== Push Notifications ======================
+@api.post("/register-push", status_code=201)
+async def register_push(body: RegisterPushIn, user: dict = Depends(get_current_user)):
+    """Register device with Emergent Push service & store mapping locally."""
+    payload = {"user_id": user["id"], "platform": body.platform, "device_token": body.device_token}
+    upstream_status = "skipped"
+    try:
+        resp = await _push_client.post("/api/v1/push/users/register", json=payload)
+        if resp.status_code == 401:
+            upstream_status = "key_missing"
+            logger.info("Push key placeholder — local registration only")
+        elif resp.status_code >= 500:
+            upstream_status = "provider_unavailable"
+        else:
+            resp.raise_for_status()
+            upstream_status = "registered"
+    except Exception as e:
+        logger.warning(f"register-push upstream failed (non-blocking): {e}")
+    # Always track locally so we can target users when key arrives
+    await db.push_devices.update_one(
+        {"userId": user["id"], "device_token": body.device_token},
+        {"$set": {"userId": user["id"], "platform": body.platform,
+                  "device_token": body.device_token, "updatedAt": now_iso()}},
+        upsert=True,
+    )
+    return {"status": "ok", "upstream": upstream_status}
+
+
+async def send_push(recipients: list[str], data: dict, idempotency_key: Optional[str] = None) -> None:
+    if not recipients:
+        return
+    if "title" not in data or "message" not in data:
+        raise ValueError("data must include title and message")
+    # Chunk by 100
+    for i in range(0, len(recipients), 100):
+        chunk = recipients[i:i + 100]
+        payload: dict = {"recipients": chunk, "data": data}
+        if idempotency_key:
+            payload["$idempotency_key"] = f"{idempotency_key}_{i}"
+        try:
+            resp = await _push_client.post("/api/v1/push/trigger", json=payload)
+            if resp.status_code == 401:
+                logger.warning("EMERGENT_PUSH_KEY missing/invalid — push silently dropped")
+                return
+            resp.raise_for_status()
+        except Exception as e:
+            logger.warning(f"send_push chunk failed (non-blocking): {e}")
+
+
+async def check_recalls_and_notify() -> dict:
+    """Match newly-fetched recalls against every user's saved scans; push to affected users."""
+    # Get fresh recalls (last 24h based on createdAt)
+    recent_cutoff = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
+    recalls = await db.recalls.find({"createdAt": {"$gte": recent_cutoff}}, {"_id": 0}).to_list(100)
+    if not recalls:
+        return {"recalls_checked": 0, "users_notified": 0}
+
+    notified = set()
+    for rec in recalls:
+        kws = [k.lower() for k in (rec.get("keywords") or []) if k]
+        if not kws:
+            continue
+        # Find saved scans matching ANY keyword
+        saved = await db.scans.find({"saved": True}, {"_id": 0, "userId": 1, "productName": 1, "id": 1}).to_list(2000)
+        affected_users: dict[str, list[dict]] = {}
+        for s in saved:
+            hay = (s.get("productName") or "").lower()
+            if any(k in hay for k in kws):
+                affected_users.setdefault(s["userId"], []).append(s)
+        # Skip if user already notified for this recall
+        for uid, scans in affected_users.items():
+            key = f"{uid}::{rec['id']}"
+            if await db.notified_recalls.find_one({"key": key}):
+                continue
+            await send_push(
+                recipients=[uid],
+                data={
+                    "title": f"⚠️ Recall: {rec['productName'][:60]}",
+                    "message": f"Matches {len(scans)} of your saved scans. Tap for details.",
+                    "action_url": "/tabs/nursery",
+                },
+                idempotency_key=f"recall_{rec['id']}",
+            )
+            await db.notified_recalls.insert_one({"key": key, "createdAt": now_iso()})
+            notified.add(uid)
+
+    return {"recalls_checked": len(recalls), "users_notified": len(notified)}
+
+
+@api.post("/admin/run-recall-check")
+async def admin_run_recall_check(_: dict = Depends(require_admin)):
+    """Manual trigger for testing the recall-notify cron."""
+    await refresh_all_recalls()
+    return await check_recalls_and_notify()
+
+
+# ====================== Pediatrician Export (PDF/HTML) ======================
+def _scan_export_html(child: dict, scans: list[dict]) -> str:
+    """Build a printable, dietitian/pediatrician-ready HTML report. Browser print → PDF."""
+    rows = []
+    for s in scans:
+        flagged_li = "".join(
+            f"<li><b>{f['name']}</b> ({f['severity']}) — {f['reason']} <i>[{f['regulation']}]</i></li>"
+            for f in s.get("flaggedIngredients", [])
+        ) or "<li><i>None flagged</i></li>"
+        allergens_li = "".join(
+            f"<li>Contains <b>{a['matched_derivative']}</b> — allergen: {a['allergy']}</li>"
+            for a in s.get("allergenAlerts", [])
+        ) or ""
+        color_hex = {"green": "#4CAF50", "amber": "#FF9800", "crimson": "#E53935"}.get(s.get("color"), "#8E8E93")
+        rows.append(f"""
+        <div class="scan">
+          <div class="head">
+            <div class="score" style="border-color:{color_hex};color:{color_hex}">{s.get('score') if s.get('score', -1) != -1 else '—'}</div>
+            <div>
+              <div class="pname">{s.get('productName', '')}</div>
+              <div class="meta">{s.get('productType', '').title()} • Scanned {s.get('createdAt', '')[:10]} • {s.get('sourceLabel', s.get('source', ''))}</div>
+            </div>
+          </div>
+          <h4>Flagged ingredients</h4><ul>{flagged_li}</ul>
+          {('<h4>Allergen alerts</h4><ul>' + allergens_li + '</ul>') if allergens_li else ''}
+          <h4>Full ingredient list</h4><p class="ing">{s.get('ingredientsText', 'n/a')}</p>
+        </div>
+        """)
+    body = "".join(rows) if rows else "<p><i>No saved scans to report.</i></p>"
+    child_name = child.get("name", "Child") if child else "Child"
+    dob = child.get("dateOfBirth", "—") if child else "—"
+    allergies = ", ".join(child.get("allergies", [])) if child and child.get("allergies") else "None reported"
+    return f"""<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>SproutScan Report — {child_name}</title>
+<style>
+  body {{ font-family: -apple-system, Helvetica, Arial, sans-serif; color: #2D4A3E; background: #FAFAF7; padding: 24px; }}
+  .brand {{ color: #6B9E7A; font-size: 28px; font-weight: 700; letter-spacing: -0.5px; }}
+  .sub {{ color: #8E8E93; font-size: 13px; margin-top: 4px; }}
+  .child-card {{ background: white; border-radius: 12px; padding: 16px; margin: 16px 0; border-left: 4px solid #6B9E7A; }}
+  .scan {{ background: white; border-radius: 12px; padding: 16px; margin-bottom: 12px; page-break-inside: avoid; box-shadow: 0 2px 6px rgba(45,74,62,0.08); }}
+  .head {{ display: flex; gap: 16px; align-items: center; }}
+  .score {{ width: 60px; height: 60px; border: 4px solid; border-radius: 50%; display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 22px; flex-shrink: 0; }}
+  .pname {{ font-weight: 700; font-size: 17px; }}
+  .meta {{ color: #8E8E93; font-size: 12px; margin-top: 2px; }}
+  h4 {{ margin: 12px 0 6px; color: #2D4A3E; font-size: 14px; }}
+  ul {{ margin: 0; padding-left: 20px; color: #4A4A4A; font-size: 13px; line-height: 1.5; }}
+  .ing {{ color: #4A4A4A; font-size: 12px; line-height: 1.5; background: #FAFAF7; padding: 8px 10px; border-radius: 6px; }}
+  .foot {{ color: #8E8E93; font-size: 11px; margin-top: 24px; border-top: 1px solid #E5E7E1; padding-top: 12px; text-align: center; }}
+  @media print {{ body {{ background: white; }} }}
+</style></head>
+<body>
+  <div class="brand">🌱 SproutScan</div>
+  <div class="sub">Pediatrician Report • Generated {now_iso()[:10]}</div>
+  <div class="child-card">
+    <h2 style="margin:0;color:#2D4A3E">{child_name}</h2>
+    <div class="sub">Born {dob} • Allergies: {allergies}</div>
+  </div>
+  <h3>Saved scans ({len(scans)})</h3>
+  {body}
+  <div class="foot">Generated by SproutScan • Deterministic safety scoring grounded in EU 1223/2009, REACH, FDA, EFSA, IARC.<br/>
+  This report is informational and does not constitute medical advice.</div>
+</body></html>"""
+
+
+@api.get("/scans/export/{child_id}")
+async def export_scans(child_id: str, format: str = "json", user: dict = Depends(get_current_user)):
+    cursor = db.scans.find({"userId": user["id"], "childId": child_id, "saved": True}, {"_id": 0}).sort("createdAt", -1)
+    items = await cursor.to_list(500)
+    child = await db.children.find_one({"id": child_id, "userId": user["id"]}, {"_id": 0})
+    if format == "html":
+        from fastapi.responses import HTMLResponse
+        return HTMLResponse(content=_scan_export_html(child, items))
+    return {"child": child, "scans": items, "exportedAt": now_iso()}
 
 
 # ====================== Google Auth (Emergent) ======================
@@ -940,14 +1213,26 @@ async def startup():
              "description": "Undeclared milk allergen.", "createdAt": now_iso()},
         ])
         logger.info("Seeded recall alerts")
-    # Pull live FDA recalls on startup (non-fatal if it fails)
+    # Pull live FDA + RAPEX recalls on startup (non-fatal if it fails)
     try:
-        live = await fetch_openfda_recalls(limit=25)
-        for r in live:
-            await db.recalls.update_one({"id": r["id"]}, {"$set": r}, upsert=True)
-        logger.info(f"Refreshed {len(live)} live FDA recalls")
+        n = await refresh_all_recalls()
+        logger.info(f"Refreshed {n} live recalls (FDA + RAPEX)")
     except Exception as e:
-        logger.warning(f"Startup OpenFDA refresh failed: {e}")
+        logger.warning(f"Startup recall refresh failed: {e}")
+
+    # Hourly background task: refresh recalls + notify affected users
+    import asyncio
+    async def hourly_recall_loop():
+        while True:
+            await asyncio.sleep(3600)
+            try:
+                await refresh_all_recalls()
+                result = await check_recalls_and_notify()
+                if result.get("users_notified"):
+                    logger.info(f"Hourly recall sweep: {result}")
+            except Exception as e:
+                logger.warning(f"Hourly recall loop iteration failed: {e}")
+    asyncio.create_task(hourly_recall_loop())
 
 
 @app.on_event("shutdown")

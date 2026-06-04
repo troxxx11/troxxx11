@@ -74,7 +74,17 @@ export default function ScanResult() {
 
         <Card style={{ marginBottom: spacing.md }}>
           <Text style={styles.pname}>{scan.productName}</Text>
-          <Text style={styles.ptype}>{scan.productType}</Text>
+          <View style={styles.metaRow}>
+            <Text style={styles.ptype}>{scan.productType}</Text>
+            {scan.sourceLabel && <View style={styles.srcBadge}><Text style={styles.srcText}>via {scan.sourceLabel}</Text></View>}
+            {scan.modeUsed && scan.modeUsed !== "child" && (
+              <View style={[styles.srcBadge, { backgroundColor: colors.amberDim }]}>
+                <Text style={[styles.srcText, { color: colors.warningAmber }]}>
+                  {scan.modeUsed === "pregnancy" ? "pregnancy mode" : scan.modeUsed === "infant" ? "infant strict" : "toddler strict"}
+                </Text>
+              </View>
+            )}
+          </View>
           <Text style={styles.hook} testID="hook-line">{scan.hookLine}</Text>
         </Card>
 
@@ -160,7 +170,10 @@ const styles = StyleSheet.create({
   scoreLabel: { fontSize: 12, color: colors.muted, marginTop: -4 },
   band: { fontSize: 18, fontWeight: "700", marginTop: spacing.md },
   pname: { fontSize: 18, fontWeight: "700", color: colors.headers },
-  ptype: { color: colors.muted, marginTop: 2, textTransform: "capitalize" },
+  metaRow: { flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6, marginTop: 4 },
+  ptype: { color: colors.muted, textTransform: "capitalize" },
+  srcBadge: { backgroundColor: colors.primaryDim, paddingHorizontal: 8, paddingVertical: 2, borderRadius: radius.full },
+  srcText: { color: colors.primary, fontSize: 11, fontWeight: "700" },
   hook: { color: colors.body, marginTop: spacing.sm, fontSize: 15, lineHeight: 22 },
   cardHead: { flexDirection: "row", alignItems: "center", gap: spacing.sm, marginBottom: spacing.xs },
   cardHeadText: { fontWeight: "700", color: colors.headers, fontSize: 15 },
