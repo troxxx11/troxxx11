@@ -196,6 +196,14 @@ class CheckoutIn(BaseModel):
     plan: str  # premium_monthly | premium_yearly
 
 
+class OffContributeIn(BaseModel):
+    scanId: str
+    productName: str
+    brand: Optional[str] = None
+    ingredients: str
+    category: Optional[str] = None
+
+
 # ====================== Helpers ======================
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -425,8 +433,40 @@ async def llm_ocr_extract(image_base64: str) -> dict:
     }
 
 
+    scan = {
+        "id": scan_id,
+        "userId": user_id,
+        "childId": child_id,
+        "productName": product_name,
+        "productType": product_type,
+        "ingredientsText": ingredients,
+        "score": score,
+        "color": color,
+        "bandLabel": band,
+        "hookLine": hook,
+        "flaggedIngredients": flagged,
+        "allergenAlerts": allergens,
+        "swapSuggestions": swaps,
+        "ocrConfidence": confidence,
+        "source": source,
+        "sourceLabel": source_label,
+        "barcode": barcode,
+        "modeUsed": "pregnancy" if is_pregnancy else ("infant" if age_years is not None and age_years < 1 else
+                    "toddler" if age_years is not None and age_years < 3 else "child"),
+        "ageYearsAtScan": age_years,
+        "saved": False,
+        "createdAt": now_iso(),
+    }
+    return scan
+
+
 async def build_scan_record(user_id: str, child_id: Optional[str], product_name: str, product_type: str,
                              ingredients: str, confidence: str, source: str) -> dict:
+    return await _build_scan_record(user_id, child_id, product_name, product_type, ingredients, confidence, source, barcode=None)
+
+
+async def _build_scan_record(user_id: str, child_id: Optional[str], product_name: str, product_type: str,
+                              ingredients: str, confidence: str, source: str, barcode: Optional[str] = None) -> dict:
     child = None
     if child_id:
         child = await db.children.find_one({"id": child_id, "userId": user_id}, {"_id": 0})
@@ -445,7 +485,6 @@ async def build_scan_record(user_id: str, child_id: Optional[str], product_name:
         label_for = f"{child['name']} (pregnancy)"
     hook = hook_line(score, color, label_for)
 
-    # Derive lookup-source label for badge
     source_label = source
     if ":" in source:
         source_label = source.split(":", 1)[1]
@@ -472,6 +511,7 @@ async def build_scan_record(user_id: str, child_id: Optional[str], product_name:
         "ocrConfidence": confidence,
         "source": source,
         "sourceLabel": source_label,
+        "barcode": barcode,
         "modeUsed": "pregnancy" if is_pregnancy else ("infant" if age_years is not None and age_years < 1 else
                     "toddler" if age_years is not None and age_years < 3 else "child"),
         "ageYearsAtScan": age_years,
@@ -602,10 +642,7 @@ async def barcode_scan(body: BarcodeIn, user: dict = Depends(get_current_user)):
         except Exception as e:
             logger.warning(f"Gemini barcode lookup failed: {e}")
 
-    scan = await build_scan_record(
-        user["id"], body.childId, product_name, ptype, ingredients,
-        "high" if ingredients else "low", f"barcode:{source_label}",
-    )
+    scan = await _build_scan_record(user["id"], body.childId, product_name, ptype, ingredients, "high" if ingredients else "low", f"barcode:{source_label}", barcode=barcode)
     await db.scans.insert_one({**scan})
     if quota_consumed:
         await increment_scan_count(user["id"])
@@ -940,6 +977,76 @@ async def admin_run_recall_check(_: dict = Depends(require_admin)):
     """Manual trigger for testing the recall-notify cron."""
     await refresh_all_recalls()
     return await check_recalls_and_notify()
+
+
+# ====================== OpenFoodFacts Contribution & Nursery Audit ======================
+@api.post("/off/contribute")
+async def off_contribute(body: OffContributeIn, user: dict = Depends(get_current_user)):
+    """Submit an unknown product back to OpenFoodFacts as a community contribution."""
+    scan = await db.scans.find_one({"id": body.scanId, "userId": user["id"]}, {"_id": 0})
+    if not scan:
+        raise HTTPException(404, "Scan not found")
+    barcode = scan.get("barcode")
+    if not barcode:
+        raise HTTPException(400, "Scan has no barcode; only barcode-failed scans can be contributed")
+
+    off_status = "queued"
+    try:
+        async with httpx.AsyncClient(timeout=15) as c:
+            form = {
+                "code": barcode,
+                "product_name": body.productName,
+                "ingredients_text": body.ingredients,
+                "brands": body.brand or "",
+                "categories": body.category or "",
+                "lang": "en",
+                "user_id": "sproutscan_anon",
+            }
+            r = await c.post("https://world.openfoodfacts.org/cgi/product_jqm2.pl", data=form)
+            off_status = "submitted" if r.status_code in (200, 201) else f"off_returned_{r.status_code}"
+    except Exception as e:
+        logger.warning(f"OFF contribution failed (non-blocking): {e}")
+        off_status = "failed"
+
+    cid = str(uuid.uuid4())
+    await db.off_contributions.insert_one({
+        "id": cid, "userId": user["id"], "scanId": body.scanId, "barcode": barcode,
+        "productName": body.productName, "brand": body.brand, "ingredients": body.ingredients,
+        "category": body.category, "status": off_status, "createdAt": now_iso(),
+    })
+    return {"id": cid, "status": off_status, "barcode": barcode}
+
+
+@api.get("/nursery/audit")
+async def nursery_audit(user: dict = Depends(get_current_user)):
+    """Aggregate stats across user's saved scans — for the shareable infographic."""
+    saved = await db.scans.find({"userId": user["id"], "saved": True}, {"_id": 0}).to_list(1000)
+    if not saved:
+        return {"totalScans": 0, "averageScore": None, "nonToxicPercent": 0,
+                "greenCount": 0, "amberCount": 0, "crimsonCount": 0,
+                "topFlagged": [], "categories": {}, "child": None}
+    scored = [s["score"] for s in saved if s.get("score", -1) >= 0]
+    avg = round(sum(scored) / len(scored)) if scored else 0
+    green = sum(1 for s in saved if s.get("color") == "green")
+    amber = sum(1 for s in saved if s.get("color") == "amber")
+    crimson = sum(1 for s in saved if s.get("color") == "crimson")
+    non_toxic_pct = round((green / len(saved)) * 100) if saved else 0
+
+    from collections import Counter
+    flag_counter: Counter = Counter()
+    for s in saved:
+        for f in s.get("flaggedIngredients", []):
+            flag_counter[f.get("name", "?")] += 1
+    top_flagged = [{"name": n, "count": c} for n, c in flag_counter.most_common(5)]
+    cat_counter: Counter = Counter(s.get("productType", "unknown") for s in saved)
+
+    child = await db.children.find_one({"userId": user["id"]}, {"_id": 0}, sort=[("createdAt", 1)])
+    return {
+        "totalScans": len(saved), "averageScore": avg, "nonToxicPercent": non_toxic_pct,
+        "greenCount": green, "amberCount": amber, "crimsonCount": crimson,
+        "topFlagged": top_flagged, "categories": dict(cat_counter),
+        "child": {"name": child["name"], "isPregnancy": bool(child.get("isPregnancy"))} if child else None,
+    }
 
 
 # ====================== Pediatrician Export (PDF/HTML) ======================

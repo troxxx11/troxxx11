@@ -151,6 +151,26 @@ export default function ScanResult() {
           </>
         ) : null}
 
+        {/* Show OFF contribute CTA if barcode scan failed (no ingredients found) */}
+        {scan.barcode && (!scan.ingredientsText || scan.score === -1) && (
+          <Card style={{ marginTop: spacing.md, backgroundColor: colors.primaryDim, borderLeftWidth: 4, borderLeftColor: colors.primary }}>
+            <View style={styles.cardHead}>
+              <Sparkles color={colors.primary} size={18} />
+              <Text style={styles.cardHeadText}>Help build the database</Text>
+            </View>
+            <Text style={{ color: colors.body, marginTop: 4, lineHeight: 20 }}>
+              This product wasn't in any open database. Add it to Open Food Facts so every parent worldwide can scan it instantly.
+            </Text>
+            <Button
+              title="Contribute to Open Food Facts"
+              onPress={() => router.push({ pathname: "/off-contribute/[scanId]", params: { scanId: scan.id } })}
+              variant="secondary"
+              testID="off-contribute-cta"
+              style={{ marginTop: spacing.sm }}
+            />
+          </Card>
+        )}
+
         {!scan.saved && (
           <Button title="Save to Nursery" onPress={save} loading={saving} testID="save-nursery-button" style={{ marginTop: spacing.lg }} />
         )}

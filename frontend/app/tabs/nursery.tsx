@@ -2,7 +2,7 @@ import React, { useEffect, useState, useCallback } from "react";
 import { View, Text, StyleSheet, FlatList, TouchableOpacity, RefreshControl, ActivityIndicator } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useFocusEffect, useRouter } from "expo-router";
-import { FolderHeart, ChevronRight, AlertTriangle } from "lucide-react-native";
+import { FolderHeart, ChevronRight, AlertTriangle, Share2 } from "lucide-react-native";
 
 import { useAuth, authedFetch } from "@/src/auth";
 import { Card } from "@/src/components/Card";
@@ -48,8 +48,20 @@ export default function NurseryTab() {
   return (
     <SafeAreaView style={{ flex: 1, backgroundColor: colors.background }} edges={["top"]}>
       <View style={styles.header}>
-        <Text style={styles.h1}>Nursery</Text>
-        <Text style={styles.sub}>Your saved scans</Text>
+        <View>
+          <Text style={styles.h1}>Nursery</Text>
+          <Text style={styles.sub}>Your saved scans</Text>
+        </View>
+        {items.length >= 3 && (
+          <TouchableOpacity
+            onPress={() => router.push("/nursery-audit")}
+            testID="nursery-audit-button"
+            style={styles.auditBtn}
+          >
+            <Share2 color={colors.primary} size={16} />
+            <Text style={styles.auditText}>Share</Text>
+          </TouchableOpacity>
+        )}
       </View>
       {loading ? (
         <View style={styles.empty}><ActivityIndicator color={colors.primary} /></View>
@@ -109,9 +121,11 @@ export default function NurseryTab() {
 }
 
 const styles = StyleSheet.create({
-  header: { padding: spacing.lg, paddingBottom: spacing.sm },
+  header: { padding: spacing.lg, paddingBottom: spacing.sm, flexDirection: "row", justifyContent: "space-between", alignItems: "flex-end" },
   h1: { fontSize: 26, fontWeight: "700", color: colors.headers },
   sub: { color: colors.muted, marginTop: 4 },
+  auditBtn: { flexDirection: "row", alignItems: "center", gap: 6, backgroundColor: colors.primaryDim, paddingHorizontal: 14, paddingVertical: 8, borderRadius: radius.full },
+  auditText: { color: colors.primary, fontWeight: "700", fontSize: 13 },
   empty: { flex: 1, alignItems: "center", justifyContent: "center", padding: spacing.xl },
   emptyH: { fontSize: 18, fontWeight: "700", color: colors.headers, marginTop: spacing.md },
   emptySub: { color: colors.muted, marginTop: 4, textAlign: "center" },
